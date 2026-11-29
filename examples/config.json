@@ -1,0 +1,59 @@
+{
+  "real_agy_path": "/home/yesh/.local/bin/agy",
+  "cache_ttl_seconds": 300,
+  "probe_timeout_seconds": 4,
+  "min_5h_pct": 2.0,
+  "min_weekly_pct": 2.0,
+  "chain_statusline_cmd": "",
+  "classifier": {
+    "interactive_default_tier": "medium",
+    "git_dirty_file_threshold": 5,
+    "ollama_enabled": false,
+    "ollama_url": "http://127.0.0.1:11434/api/generate",
+    "ollama_model": "qwen2.5:1.5b",
+    "ollama_timeout_ms": 400
+  },
+  "tiers": {
+    "low": [
+      {
+        "model": "Gemini 4 Hydrogen",
+        "bucket": "gemini",
+        "effort": "low"
+      },
+      {
+        "model": "Claude Sonnet 5.5",
+        "bucket": "3p",
+        "effort": "low"
+      }
+    ],
+    "medium": [
+      {
+        "model": "Orchestrator (Carbon)",
+        "bucket": "gemini",
+        "effort": "medium"
+      },
+      {
+        "model": "Claude Sonnet 5.5",
+        "bucket": "3p",
+        "effort": "medium"
+      }
+    ],
+    "high": [
+      {
+        "model": "Orchestrator (Neon)",
+        "bucket": "gemini",
+        "effort": "high"
+      },
+      {
+        "model": "Claude Opus 5.5",
+        "bucket": "3p",
+        "effort": "high"
+      },
+      {
+        "model": "Claude Sonnet 5.5",
+        "bucket": "3p",
+        "effort": "high"
+      }
+    ]
+  }
+}

@@ -1,0 +1,15 @@
+#!/usr/bin/env -S python3 -S
+# agy-route launcher. Symlink this as ~/bin/agy.
+# Kept tiny on purpose: importing agy_route (instead of executing it as a
+# script) lets Python reuse the cached bytecode in __pycache__, and -S skips
+# site-packages scanning. Together these keep warm start-up latency low (NFR-1).
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import agy_route  # noqa: E402
+
+try:
+    sys.exit(agy_route.main())
+except KeyboardInterrupt:
+    sys.exit(130)
