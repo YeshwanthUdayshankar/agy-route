@@ -5,6 +5,7 @@ Behaviour is driven by environment variables:
   FAKE_AGY_LOG          append one JSON line per invocation: {"argv": [...], "stdin": "..."}
   FAKE_AGY_429_MODELS   '|'-separated model names that fail with a 429 on stderr
   FAKE_AGY_USAGE        text printed for `-p /usage`
+  FAKE_AGY_MODELS       text printed for `models`
   FAKE_AGY_SLEEP        seconds to sleep on `-p /usage` (to test the probe timeout)
 """
 import json
@@ -23,6 +24,10 @@ if not sys.stdin.isatty():
 if os.environ.get("FAKE_AGY_LOG"):
     with open(os.environ["FAKE_AGY_LOG"], "a", encoding="utf-8") as fh:
         fh.write(json.dumps({"argv": argv, "stdin": stdin}) + "\n")
+
+if argv[:1] == ["models"]:
+    sys.stdout.write(os.environ.get("FAKE_AGY_MODELS", ""))
+    sys.exit(0)
 
 if argv[:2] == ["-p", "/usage"]:
     time.sleep(float(os.environ.get("FAKE_AGY_SLEEP", "0")))

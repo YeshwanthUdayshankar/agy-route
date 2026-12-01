@@ -200,6 +200,49 @@ class AcceptanceTests(Env):
         self.assertIn("fake-agy response model=Claude Sonnet 5.5", r.stdout)
         self.assertIn("429", r.stderr)  # child stderr is passed through
 
+    def test_429_mark_expires(self):
+        self.write_quota(bucket(80), bucket(100))
+        self.run_agy("-p", "refactor module",
+                     env={"FAKE_AGY_429_MODELS": "Orchestrator (Carbon)"})
+        g = self.read_quota()["buckets"]["gemini"]
+        now = time.time()
+        for key in ("weekly_reset_at", "five_hour_reset_at"):
+            self.assertGreater(g[key], now)
+            self.assertLess(g[key], now + 901)
+
+    def test_stale_exhausted_cache_fails_open(self):
+        # Poisoned cache from an old 429 (no reset times) + failing probe.
+        self.write_config({"probe_timeout_seconds": 0.5})
+        self.write_quota({"weekly_remaining_pct": 0.0},
+                         {"weekly_remaining_pct": 0.0, "five_hour_remaining_pct": 0.0},
+                         age=10_000)
+        r = self.run_agy("-p", "x", env={"FAKE_AGY_SLEEP": "5"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("stale cache says all pools exhausted", r.stderr)
+        self.assertNotIn("all quota pools exhausted", r.stderr)
+
+
+class TabularUsageTests(unittest.TestCase):
+    RAW = (
+        "Gemini Models\tWeekly Limit Remaining\t0%\t2026-12-03T14:30:11Z\n"
+        "Gemini Models\tFive Hour Limit Remaining\tdisabled\n"
+        "Claude and GPT models\tWeekly Limit Remaining\t7%\t2026-12-06T16:25:06Z\n"
+        "Claude and GPT models\tFive Hour Limit Remaining\t81%\t2026-11-30T18:36:28Z\n"
+    )
+
+    def test_tabular_rows_merge_and_iso_resets(self):
+        now = 1796045200.0  # 2026-11-30T13:26:40Z
+        u = ar.parse_usage_text(self.RAW, now)
+        g, p = u["gemini"], u["3p"]
+        self.assertEqual(g["weekly_remaining_pct"], 0.0)
+        self.assertEqual(g["weekly_reset_at"], 1796308211)
+        self.assertTrue(g["five_hour_disabled"])
+        self.assertEqual(p["weekly_remaining_pct"], 7.0)
+        self.assertEqual(p["weekly_reset_at"], 1796574306)
+        self.assertEqual(p["five_hour_remaining_pct"], 81.0)
+        self.assertFalse(p["five_hour_disabled"])
+        self.assertEqual(p["five_hour_reset_at"], 1796063788)
+
 
 class FunctionalTests(Env):
     def test_fr2_recursion_guard(self):
@@ -462,6 +505,559 @@ class ParserUnitTests(unittest.TestCase):
         self.assertEqual(ar._get_prompt(inv, inv.prompt_index), "hi there")
         self.assertIsNone(ar.parse_invocation(["-c"], cfg).bypass_reason)
         self.assertIsNotNone(ar.parse_invocation(["-m", "x"], cfg).bypass_reason)
+
+
+class TaskAndDistributionTests(Env):
+    def _load_example_overrides(self) -> dict:
+        with open(os.path.join(ROOT, "examples", "config.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+        data["real_agy_path"] = self.real
+        return data
+
+    def test_classify_task_categories(self):
+        cases = [
+            ("audit JWT and SPIFFE token verification", "security"),
+            ("Traceback (most recent call last):\n  File \"a.py\", line 1\nRuntimeError: boom", "debug"),
+            ("design a distributed system architecture for multi-region failover", "architecture"),
+            ("please do a code review of this PR diff for edge cases", "review"),
+            ("implement a rate limiter middleware with unit tests", "coding"),
+            ("fix typo in README and write a commit message", "quick"),
+            ("compare Redis vs Valkey and explain how clustering works", "research"),
+            ("hello there", "general"),
+        ]
+        for text, expected in cases:
+            task, _signals = ar.classify_task(text)
+            self.assertEqual(task, expected, f"prompt={text!r}")
+
+    def test_short_engineering_prompts_score_medium_not_low(self):
+        for prompt in (
+            "implement rate limiter middleware",
+            "write unit tests for parser",
+            "add pagination endpoint to api",
+            "review this PR diff for edge cases",
+        ):
+            score, _ = ar.score_prompt(prompt)
+            self.assertEqual(ar.score_to_tier(score), "medium", f"prompt={prompt!r} score={score}")
+
+    def test_multi_file_and_multi_step_signals(self):
+        p = "Update src/auth.py and src/router.py:\n1. Validate input\n2. Add retry"
+        score, reasons = ar.score_prompt(p)
+        self.assertTrue(any("multi-file" in r for r in reasons), reasons)
+        self.assertTrue(any("multi-step" in r for r in reasons), reasons)
+        self.assertGreaterEqual(score, 2)
+
+    def test_inline_task_and_combined_tags(self):
+        self.assertEqual(ar.strip_inline_tags("!coding build parser"), ("build parser", None, "coding"))
+        self.assertEqual(ar.strip_inline_tags("!high:security audit auth"), ("audit auth", "high", "security"))
+        self.assertEqual(ar.strip_inline_tags("!arch:high design mesh"), ("design mesh", "high", "architecture"))
+        self.assertEqual(ar.strip_inline_tags("!low !quick fix typo"), ("fix typo", "low", "quick"))
+        self.assertEqual(ar.strip_inline_tags("not a !coding tag"), ("not a !coding tag", None, None))
+
+    def test_task_cli_flag_stripped_and_validated(self):
+        self.write_config(self._load_example_overrides())
+        self.write_quota(bucket(80), bucket(80))
+        r = self.run_agy("--tier", "medium", "--task", "coding", "-p", "hello")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = self.last_argv()
+        self.assertNotIn("--task", argv)
+        self.assertEqual(self.model_effort(argv), ("claude-sonnet-5-5-medium", None))
+        self.assertEqual(self.run_agy("--task", "nonexistent", "-p", "hi").returncode, 2)
+
+    def test_interactive_prompt_classified(self):
+        self.write_quota(bucket(80), bucket(80))
+        r = self.run_agy("-i", "fix typo in README")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.model_effort(self.last_argv()), ("Gemini 4 Hydrogen", "low"))
+        r = self.run_agy("-i", "design threat model for KubeRay")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.model_effort(self.last_argv()), ("Orchestrator (Neon)", "high"))
+
+    def test_task_affinity_distributes_across_slug_models(self):
+        self.write_config(self._load_example_overrides())
+        self.write_quota(bucket(80), bucket(80))
+
+        # Coding (medium) -> claude-sonnet-5-5-medium (no --effort flag for slug config)
+        r = self.run_agy("-p", "implement rate limiter middleware")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.model_effort(self.last_argv()), ("claude-sonnet-5-5-medium", None))
+
+        # Architecture (high) -> gemini-pro-orchestrator-neon
+        r = self.run_agy("-p", "architect distributed system design for failover")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.model_effort(self.last_argv()), ("gemini-pro-orchestrator-neon", None))
+
+        # Security (high) -> claude-opus-5-5-high
+        r = self.run_agy("-p", "audit SPIFFE JWT validation")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.model_effort(self.last_argv()), ("claude-opus-5-5-high", None))
+
+        # Quick (low) -> gemini-4-hydrogen-low
+        r = self.run_agy("-p", "fix typo in README")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.model_effort(self.last_argv()), ("gemini-4-hydrogen-low", None))
+
+    def test_weighted_distribution_uses_multiple_models_in_same_bucket(self):
+        # Two models in the same 3p bucket with weights; Gemini depleted -> both 3p models get used!
+        self.write_config({
+            "tiers": {
+                "medium": [
+                    {"model": "gemini-pro-orchestrator", "bucket": "gemini", "weight": 0.4},
+                    {"model": "gpt-oss-120b-medium", "bucket": "3p", "weight": 0.6},
+                    {"model": "claude-sonnet-5-5-medium", "bucket": "3p", "weight": 0.4},
+                ],
+            },
+        })
+        self.write_quota(bucket(0.0), bucket(90.0))
+        picked = []
+        for _ in range(10):
+            r = self.run_agy("--tier", "medium", "-p", "hello world")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            picked.append(self.model_effort(self.last_argv())[0])
+        self.assertIn("gpt-oss-120b-medium", picked)
+        self.assertIn("claude-sonnet-5-5-medium", picked)
+        self.assertGreaterEqual(picked.count("gpt-oss-120b-medium"), 5)
+        self.assertGreaterEqual(picked.count("claude-sonnet-5-5-medium"), 3)
+
+    def test_quota_paced_rebalancing_with_reset_windows(self):
+        now = int(time.time())
+        # Gemini: 40% left with 6 days remaining (pace ~0.47x, fast burn)
+        # 3p:     60% left with 1 day remaining  (pace ~4.20x, large surplus about to expire)
+        self.write_quota(
+            bucket(40.0, weekly_reset_at=now + 6 * 86400),
+            bucket(60.0, weekly_reset_at=now + 1 * 86400),
+        )
+        r = self.run_agy("--tier", "medium", "-p", "hello")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.model_effort(self.last_argv())[0], "Claude Sonnet 5.5")
+        self.assertIn("quota-paced", r.stderr)
+
+    def test_low_quota_rebalancing_without_reset_timestamps(self):
+        # Gemini at 20% (< 35% rebalance threshold), 3p at 90% -> shift load before 0%
+        self.write_quota(bucket(20.0), bucket(90.0))
+        r = self.run_agy("--tier", "medium", "-p", "hello")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.model_effort(self.last_argv())[0], "Claude Sonnet 5.5")
+
+    def test_reserve_for_high_tier_and_candidate_floor(self):
+        # Gemini at 10% (< reserve_for_high_pct=15%), 3p at 80%
+        # medium should avoid Gemini (preserve for high), while high can still use Gemini if preferred
+        self.write_quota(bucket(10.0), bucket(80.0))
+        r = self.run_agy("--tier", "medium", "-p", "hello")
+        self.assertEqual(self.model_effort(self.last_argv())[0], "Claude Sonnet 5.5")
+        self.assertIn("quota-reserve", r.stderr)
+
+        # Per-candidate min_bucket_pct: claude-opus-5-5-high requires >=20% 3p; at 3p=15% & gemini=0%,
+        # high tier falls back to claude-sonnet-5-5-high instead of burning Opus!
+        self.write_config(self._load_example_overrides())
+        self.write_quota(bucket(0.0), bucket(15.0))
+        r = self.run_agy("-p", "audit SPIFFE JWT validation")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.model_effort(self.last_argv())[0], "claude-sonnet-5-5-high")
+
+    def test_priority_strategy_preserves_strict_order(self):
+        overrides = self._load_example_overrides()
+        overrides["routing"]["strategy"] = "priority"
+        self.write_config(overrides)
+        self.write_quota(bucket(20.0), bucket(100.0))
+        r = self.run_agy("-p", "implement rate limiter middleware")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.model_effort(self.last_argv())[0], "gemini-pro-orchestrator")
+
+
+class CooldownAndTelemetryTests(Env):
+    def test_per_model_cooldown_fails_over_within_same_bucket(self):
+        # Gemini is depleted; high tier has Claude Opus 5.5 and Claude Sonnet 5.5 both in 3p.
+        # When Opus hits 429, agy-route cools down ONLY Opus, keeps 3p alive, and retries on Sonnet!
+        self.write_quota(bucket(0.0), bucket(100.0))
+        r = self.run_agy("-p", "audit SPIFFE JWT validation",
+                         env={"FAKE_AGY_429_MODELS": "Claude Opus 5.5"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        models = [self.model_effort(c["argv"])[0] for c in self.calls()]
+        self.assertEqual(models, ["Claude Opus 5.5", "Claude Sonnet 5.5"])
+        q = self.read_quota()
+        self.assertEqual(q["buckets"]["3p"]["weekly_remaining_pct"], 100.0)
+        self.assertIn("Claude Opus 5.5", q.get("model_cooldowns", {}))
+
+        # Next high request automatically skips cooled-down Opus and routes directly to Sonnet.
+        r2 = self.run_agy("-p", "audit SPIFFE JWT validation")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(self.model_effort(self.last_argv())[0], "Claude Sonnet 5.5")
+
+    def test_model_cooldown_preserved_across_statusline_update(self):
+        now = time.time()
+        state = ar.merge_buckets(
+            None,
+            {"3p": bucket(90.0)},
+            "429",
+            now,
+            model_cooldowns={
+                "Claude Opus 5.5": {"until": int(now + 600), "bucket": "3p", "reason": "429"},
+                "Expired Model": {"until": int(now - 10), "bucket": "3p", "reason": "429"},
+            },
+        )
+        merged = ar.merge_buckets(state, {"gemini": bucket(50.0)}, "statusline", now + 5)
+        self.assertIn("Claude Opus 5.5", merged.get("model_cooldowns", {}))
+        self.assertNotIn("Expired Model", merged.get("model_cooldowns", {}))
+
+    def test_cooldown_scope_model_never_poisons_bucket(self):
+        self.write_config({"routing": {"cooldown_scope": "model"}})
+        self.write_quota(bucket(80.0), bucket(100.0))
+        r = self.run_agy("-p", "refactor module",
+                         env={"FAKE_AGY_429_MODELS": "Orchestrator (Carbon)"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        q = self.read_quota()
+        self.assertEqual(q["buckets"]["gemini"]["weekly_remaining_pct"], 80.0)
+        self.assertIn("Orchestrator (Carbon)", q.get("model_cooldowns", {}))
+
+    def test_two_hop_failover_with_max_failover_retries(self):
+        self.write_config({"routing": {"max_failover_retries": 2}})
+        self.write_quota(bucket(80.0), bucket(100.0))
+        r = self.run_agy("-p", "design threat model for KubeRay",
+                         env={"FAKE_AGY_429_MODELS": "Orchestrator (Neon)|Claude Opus 5.5"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        models = [self.model_effort(c["argv"])[0] for c in self.calls()]
+        self.assertEqual(models, ["Orchestrator (Neon)", "Claude Opus 5.5", "Claude Sonnet 5.5"])
+
+    def test_history_and_route_stats_and_status(self):
+        with open(os.path.join(ROOT, "examples", "config.json"), encoding="utf-8") as fh:
+            overrides = json.load(fh)
+        overrides["real_agy_path"] = self.real
+        self.write_config(overrides)
+        now = int(time.time())
+        self.write_quota(
+            bucket(70.0, weekly_reset_at=now + 4 * 86400),
+            bucket(85.0, weekly_reset_at=now + 3 * 86400),
+        )
+        self.run_agy("-p", "implement rate limiter middleware")
+        self.run_agy("-p", "fix typo in README")
+        self.run_agy("-p", "audit SPIFFE JWT validation")
+
+        r_json = self.run_agy("--route-stats", "--json")
+        self.assertEqual(r_json.returncode, 0, r_json.stderr)
+        stats = json.loads(r_json.stdout)
+        self.assertEqual(stats["total"], 3)
+        self.assertEqual(stats["by_task"]["coding"], 1)
+        self.assertEqual(stats["by_task"]["quick"], 1)
+        self.assertEqual(stats["by_task"]["security"], 1)
+        self.assertIn("gemini", stats["by_bucket"])
+        self.assertIn("3p", stats["by_bucket"])
+
+        r_txt = self.run_agy("--route-stats")
+        self.assertEqual(r_txt.returncode, 0, r_txt.stderr)
+        self.assertIn("By pool:", r_txt.stdout)
+        self.assertIn("By model:", r_txt.stdout)
+        self.assertIn("By task:", r_txt.stdout)
+
+        r_status = self.run_agy("--route-status")
+        self.assertEqual(r_status.returncode, 0, r_status.stderr)
+        self.assertIn("pace=", r_status.stdout)
+        self.assertIn("Task routing preview", r_status.stdout)
+        self.assertIn("Recent usage", r_status.stdout)
+
+    def test_route_classify_and_dry_run_no_history(self):
+        self.write_quota(bucket(80.0), bucket(80.0))
+        r = self.run_agy("--route-classify", "implement rate limiter middleware")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["tier"], "medium")
+        self.assertEqual(data["task"], "coding")
+        self.assertIsNotNone(data["selected"])
+
+        r_dry = self.run_agy("-p", "implement rate limiter middleware", env={"AGY_ROUTE_DRY_RUN": "1"})
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.cache, "history.jsonl")))
+
+
+SAMPLE_MODELS_TEXT = (
+    "\r\u280b Fetching available models...\r\x1b[0mgemini-4-neon-high             Gemini 4 Neon (High)\n"
+    "gemini-4-neon-xhigh            Gemini 4 Neon (XHigh)\n"
+    "gemini-4-carbon-medium         Gemini 4 Carbon (Medium)\n"
+    "gemini-4-hydrogen-low          Gemini 4 Hydrogen (Low)\n"
+    "gemini-pro-orchestrator-neon   Orchestrator (Neon)\n"
+    "gemini-pro-orchestrator        Orchestrator (Carbon)\n"
+    "gemini-pro-orchestrator-argon  Orchestrator (Argon)\n"
+    "claude-opus-5-5-medium         Claude Opus 5.5 (Medium)\n"
+    "claude-opus-5-5-high           Claude Opus 5.5 (High)\n"
+    "claude-sonnet-5-5-low          Claude Sonnet 5.5 (Low)\n"
+    "claude-sonnet-5-5-medium       Claude Sonnet 5.5 (Medium)\n"
+    "claude-sonnet-5-5-high         Claude Sonnet 5.5 (High)\n"
+)
+
+
+class RebalanceTests(Env):
+    def test_parse_models_text_handles_spinner_ansi_and_json(self):
+        parsed = ar.parse_models_text(SAMPLE_MODELS_TEXT)
+        slugs = [m["model"] for m in parsed]
+        self.assertIn("gemini-4-neon-high", slugs)
+        self.assertIn("gemini-pro-orchestrator-argon", slugs)
+        self.assertIn("claude-opus-5-5-high", slugs)
+        self.assertEqual(len(slugs), 12)
+        argon = next(m for m in parsed if m["model"] == "gemini-pro-orchestrator-argon")
+        self.assertEqual(argon["bucket"], "gemini")
+        self.assertEqual(argon["family"], "orchestrator-argon")
+
+        j_parsed = ar.parse_models_text(json.dumps([
+            {"id": "gemini-4-hydrogen-low", "display_name": "Gemini 4 Hydrogen (Low)"},
+            "claude-sonnet-5-5-medium",
+        ]))
+        self.assertEqual([m["model"] for m in j_parsed],
+                         ["gemini-4-hydrogen-low", "claude-sonnet-5-5-medium"])
+
+    def test_rebalance_prunes_stale_adds_live_and_writes_config(self):
+        with open(os.path.join(ROOT, "examples", "config.json"), encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        cfg["real_agy_path"] = self.real
+        self.write_config(cfg)
+
+        usage = (
+            "GEMINI MODELS\n"
+            "  5-hour limit      Disabled\n"
+            "  Weekly limit      90.00% remaining    Resets in 5d 0h 0m\n"
+            "CLAUDE AND GPT MODELS\n"
+            "  5-hour limit      100.00% remaining\n"
+            "  Weekly limit      100.00% remaining   Quota available\n"
+        )
+        r = self.run_agy("--route-rebalance", "--json",
+                         env={"FAKE_AGY_MODELS": SAMPLE_MODELS_TEXT, "FAKE_AGY_USAGE": usage})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        report = json.loads(r.stdout)
+        self.assertEqual(report["discovered_count"], 12)
+        pruned_models = [p["model"] for p in report["pruned"]]
+        self.assertIn("gpt-oss-120b-medium", pruned_models)
+
+        # Config file on disk was updated atomically and preserves classifier/real_agy_path.
+        with open(self.cfg_path, encoding="utf-8") as fh:
+            updated = json.load(fh)
+        self.assertEqual(updated["real_agy_path"], self.real)
+        med_models = [c["model"] for c in updated["tiers"]["medium"]]
+        self.assertNotIn("gpt-oss-120b-medium", med_models)
+        self.assertIn("gemini-pro-orchestrator", med_models)
+        self.assertIn("claude-sonnet-5-5-medium", med_models)
+        self.assertIn("gemini-4-carbon-medium", med_models)
+        high_models = [c["model"] for c in updated["tiers"]["high"]]
+        self.assertIn("gemini-4-neon-high", high_models)
+        for tier in ar.TIERS:
+            w_sum = sum(c["weight"] for c in updated["tiers"][tier])
+            self.assertAlmostEqual(w_sum, 1.0, places=2)
+
+    def test_rebalance_shifts_weights_and_prefs_when_pool_depleted(self):
+        self.write_config({"tiers": ar.DEFAULT_CONFIG["tiers"]})
+        r = self.run_agy("--route-rebalance", "--json",
+                         env={"FAKE_AGY_MODELS": SAMPLE_MODELS_TEXT, "FAKE_AGY_USAGE": USAGE_TEXT})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        report = json.loads(r.stdout)
+        # USAGE_TEXT has Gemini 0% and 3p 100% -> 3p dominates weights & all task prefs
+        self.assertGreaterEqual(report["pool_shares"]["3p"], 0.9)
+        self.assertLessEqual(report["pool_shares"]["gemini"], 0.1)
+        for task, pref in report["task_preferences"].items():
+            self.assertEqual(pref["buckets"][0], "3p", f"task={task}")
+        self.assertEqual(report["tiers"]["high"][0]["bucket"], "3p")
+
+    def test_rebalance_dry_run_and_no_prune_and_missing_models_fallback(self):
+        with open(os.path.join(ROOT, "examples", "config.json"), encoding="utf-8") as fh:
+            orig = json.load(fh)
+        orig["real_agy_path"] = self.real
+        self.write_config(orig)
+        with open(self.cfg_path, encoding="utf-8") as fh:
+            before_text = fh.read()
+
+        # --dry-run must NOT modify config.json
+        r_dry = self.run_agy("--route-rebalance", "--dry-run",
+                             env={"FAKE_AGY_MODELS": SAMPLE_MODELS_TEXT, "FAKE_AGY_USAGE": USAGE_TEXT})
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        self.assertIn("DRY RUN", r_dry.stdout)
+        with open(self.cfg_path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), before_text)
+
+        # --no-prune keeps gpt-oss-120b-medium even when absent from agy models
+        r_np = self.run_agy("--route-rebalance", "--no-prune", "--json",
+                            env={"FAKE_AGY_MODELS": SAMPLE_MODELS_TEXT, "FAKE_AGY_USAGE": USAGE_TEXT})
+        self.assertEqual(r_np.returncode, 0, r_np.stderr)
+        med_models = [c["model"] for c in json.loads(r_np.stdout)["tiers"]["medium"]]
+        self.assertIn("gpt-oss-120b-medium", med_models)
+
+        # Empty `agy models` output still rebalances weights without dropping models
+        r_empty = self.run_agy("--route-rebalance", "--json",
+                               env={"FAKE_AGY_MODELS": "", "FAKE_AGY_USAGE": USAGE_TEXT})
+        self.assertEqual(r_empty.returncode, 0, r_empty.stderr)
+        rep = json.loads(r_empty.stdout)
+        self.assertEqual(rep["discovered_count"], 0)
+        self.assertEqual(rep["pruned"], [])
+        self.assertGreater(len(rep["tiers"]["medium"]), 0)
+
+    def test_help_shows_wrapper_options(self):
+        # agy --help runs real agy --help and appends agy-route options
+        r = self.run_agy("--help")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.last_argv(), ["--help"])
+        self.assertIn("agy-route wrapper options", r.stdout)
+        self.assertIn("--route-rebalance", r.stdout)
+
+        # --route-help prints full wrapper help without invoking real agy
+        calls_before = len(self.calls())
+        r_rh = self.run_agy("--route-help")
+        self.assertEqual(r_rh.returncode, 0, r_rh.stderr)
+        self.assertEqual(len(self.calls()), calls_before)
+        self.assertIn("Environment variables:", r_rh.stdout)
+        self.assertIn("--route-rebalance", r_rh.stdout)
+
+        # Invoking via `agy-route --help` prints full wrapper help directly
+        r_ar = self.run_agy("--help", exe=LAUNCHER)
+        self.assertEqual(r_ar.returncode, 0, r_ar.stderr)
+        self.assertEqual(len(self.calls()), calls_before)
+        self.assertIn("Environment variables:", r_ar.stdout)
+
+
+class StickyResumeTests(Env):
+    def test_continue_and_resume_preserve_model_without_model_flag(self):
+        self.write_quota(bucket(80.0), bucket(90.0))
+        r1 = self.run_agy("-c")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(self.last_argv(), ["-c"])
+        self.assertIn("cache-sticky", r1.stderr)
+
+        r2 = self.run_agy("-r", "conv-42", "-p", "add one more test")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(self.last_argv(), ["-r", "conv-42", "-p", "add one more test"])
+        self.assertNotIn("--model", self.last_argv())
+
+    def test_explicit_tier_or_inline_tag_overrides_sticky_resume(self):
+        self.write_quota(bucket(80.0), bucket(90.0))
+        r1 = self.run_agy("-c", "--tier", "high")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(self.model_effort(self.last_argv()), ("Orchestrator (Neon)", "high"))
+
+        r2 = self.run_agy("-r", "conv-42", "-p", "!low fix typo")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(self.model_effort(self.last_argv()), ("Gemini 4 Hydrogen", "low"))
+
+    def test_resume_switches_proactively_when_previous_pool_depleted(self):
+        with open(os.path.join(ROOT, "examples", "config.json"), encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        cfg["real_agy_path"] = self.real
+        self.write_config(cfg)
+
+        # Start a session on conv-99 using coding -> claude-sonnet-5-5-medium (3p)
+        self.write_quota(bucket(80.0), bucket(80.0))
+        r1 = self.run_agy("--conversation", "conv-99", "--task", "coding", "-p", "implement parser")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(self.model_effort(self.last_argv())[0], "claude-sonnet-5-5-medium")
+
+        # While 3p is still healthy, resuming conv-99 stays cache-sticky (no --model)
+        r2 = self.run_agy("--conversation", "conv-99", "-p", "now refactor it")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertNotIn("--model", self.last_argv())
+        self.assertIn("keeping claude-sonnet-5-5-medium", r2.stderr)
+
+        # Now 3p depletes -> resuming conv-99 proactively switches to Gemini!
+        self.write_quota(bucket(80.0), bucket(0.0))
+        r3 = self.run_agy("--conversation", "conv-99", "-p", "continue coding")
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertIn("unavailable; re-routing", r3.stderr)
+        self.assertIn("/compact", r3.stderr)
+        self.assertEqual(self.model_effort(self.last_argv())[0], "gemini-pro-orchestrator")
+
+    def test_sticky_resume_can_be_disabled_and_fast_fails_when_all_exhausted(self):
+        now = int(time.time())
+        self.write_quota(bucket(0.0, weekly_reset_at=now + 3600),
+                         bucket(0.0, weekly_reset_at=now + 7200))
+        r_ex = self.run_agy("-c")
+        self.assertEqual(r_ex.returncode, 1)
+        self.assertIn("all quota pools exhausted", r_ex.stderr)
+
+        self.write_config({"routing": {"sticky_resume": False}})
+        self.write_quota(bucket(80.0), bucket(80.0))
+        r_off = self.run_agy("-c")
+        self.assertEqual(r_off.returncode, 0, r_off.stderr)
+        self.assertIn("--model", self.last_argv())
+
+    def test_idle_resume_warning_fires_after_threshold(self):
+        self.write_quota(bucket(80.0), bucket(80.0))
+        os.makedirs(self.cache, exist_ok=True)
+        # Seed a 3-hour-old history entry for conv-old and a 5-min-old entry for conv-fresh.
+        now = int(time.time())
+        with open(os.path.join(self.cache, "history.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "ts": now - 3 * 3600, "tier": "medium", "task": "coding",
+                "model": "Orchestrator (Carbon)", "bucket": "gemini",
+                "headless": True, "retry": False, "conv_id": "conv-old",
+            }) + "\n")
+            fh.write(json.dumps({
+                "ts": now - 300, "tier": "medium", "task": "coding",
+                "model": "Orchestrator (Carbon)", "bucket": "gemini",
+                "headless": True, "retry": False, "conv_id": "conv-fresh",
+            }) + "\n")
+
+        r_old = self.run_agy("-r", "conv-old", "-p", "continue")
+        self.assertEqual(r_old.returncode, 0, r_old.stderr)
+        self.assertIn("session idle", r_old.stderr)
+        self.assertIn("prompt cache likely cold", r_old.stderr)
+
+        r_fresh = self.run_agy("-r", "conv-fresh", "-p", "continue")
+        self.assertEqual(r_fresh.returncode, 0, r_fresh.stderr)
+        self.assertNotIn("session idle", r_fresh.stderr)
+
+        # Setting idle_resume_warn_minutes=0 disables the hint.
+        self.write_config({"routing": {"idle_resume_warn_minutes": 0}})
+        r_quiet = self.run_agy("-r", "conv-old", "-p", "continue")
+        self.assertNotIn("session idle", r_quiet.stderr)
+
+    def test_pre_switch_compact_runs_on_old_model_when_explicit_switch(self):
+        self.write_config({"routing": {"auto_compact_on_switch": True}})
+        self.write_quota(bucket(80.0), bucket(80.0))
+        # First start conv-1 on medium (Orchestrator (Carbon)).
+        r1 = self.run_agy("-r", "conv-1", "--tier", "medium", "-p", "start")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(len(self.calls()), 1)
+
+        # Now explicitly switch conv-1 to high (Orchestrator (Neon)) -> pre-compacts on Carbon first!
+        r2 = self.run_agy("-r", "conv-1", "--tier", "high", "-p", "deep audit")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        calls = self.calls()
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[1]["argv"], [
+            "--model", "Orchestrator (Carbon)", "--conversation", "conv-1", "-p", "/compact",
+        ])
+        self.assertEqual(self.model_effort(calls[2]["argv"]), ("Orchestrator (Neon)", "high"))
+        self.assertIn("running pre-switch /compact on Orchestrator (Carbon)", r2.stderr)
+
+    def test_pre_switch_compact_uses_new_model_when_old_pool_depleted(self):
+        with open(os.path.join(ROOT, "examples", "config.json"), encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        cfg["real_agy_path"] = self.real
+        cfg["routing"]["auto_compact_on_switch"] = True
+        self.write_config(cfg)
+
+        self.write_quota(bucket(80.0), bucket(80.0))
+        r1 = self.run_agy("--conversation", "conv-2", "--task", "coding", "-p", "implement parser")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(self.model_effort(self.last_argv())[0], "claude-sonnet-5-5-medium")
+
+        # 3p depletes -> switches to gemini-pro-orchestrator and runs /compact on the new model.
+        self.write_quota(bucket(80.0), bucket(0.0))
+        r2 = self.run_agy("--conversation", "conv-2", "-p", "continue coding")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        calls = self.calls()
+        self.assertEqual(calls[-2]["argv"], [
+            "--model", "gemini-pro-orchestrator", "--conversation", "conv-2", "-p", "/compact",
+        ])
+        self.assertEqual(self.model_effort(calls[-1]["argv"])[0], "gemini-pro-orchestrator")
+
+    def test_pre_switch_compact_skips_same_model_and_fails_open(self):
+        self.write_config({"routing": {"auto_compact_on_switch": True}})
+        self.write_quota(bucket(80.0), bucket(80.0))
+        self.run_agy("-r", "conv-3", "--tier", "medium", "-p", "start")
+
+        # Same model selected (still medium -> Orchestrator (Carbon)) -> NO compact call.
+        self.run_agy("-r", "conv-3", "--tier", "medium", "-p", "more")
+        self.assertEqual(len(self.calls()), 2)
+
+        # If pre-switch /compact fails (e.g. old model returns error), switch still proceeds!
+        r = self.run_agy("-r", "conv-3", "--tier", "high", "-p", "escalate",
+                         env={"FAKE_AGY_429_MODELS": "Orchestrator (Carbon)"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("pre-switch /compact failed", r.stderr)
+        self.assertEqual(self.model_effort(self.last_argv()), ("Orchestrator (Neon)", "high"))
 
 
 if __name__ == "__main__":

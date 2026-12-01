@@ -2,6 +2,7 @@
   "real_agy_path": "/home/yesh/.local/bin/agy",
   "cache_ttl_seconds": 300,
   "probe_timeout_seconds": 4,
+  "quota_error_cooldown_seconds": 900,
   "min_5h_pct": 2.0,
   "min_weekly_pct": 2.0,
   "chain_statusline_cmd": "",
@@ -13,46 +14,102 @@
     "ollama_model": "qwen2.5:1.5b",
     "ollama_timeout_ms": 400
   },
+  "routing": {
+    "strategy": "balanced",
+    "rebalance_below_pct": 35.0,
+    "rebalance_spread_pct": 25.0,
+    "reserve_for_high_pct": 15.0,
+    "pace_weight": 1.0,
+    "affinity_weight": 1.0,
+    "usage_balance_weight": 1.0,
+    "balance_window_hours": 24,
+    "cooldown_scope": "auto",
+    "model_cooldown_seconds": 600,
+    "max_failover_retries": 2,
+    "sticky_resume": true,
+    "idle_resume_warn_minutes": 60,
+    "auto_compact_on_switch": false,
+    "compact_timeout_seconds": 30,
+    "task_preferences": {
+      "architecture": {
+        "buckets": ["gemini", "3p"]
+      },
+      "research": {
+        "buckets": ["gemini", "3p"]
+      },
+      "coding": {
+        "buckets": ["3p", "gemini"]
+      },
+      "review": {
+        "buckets": ["3p", "gemini"]
+      },
+      "security": {
+        "buckets": ["3p", "gemini"]
+      },
+      "debug": {
+        "buckets": ["3p", "gemini"]
+      },
+      "quick": {
+        "buckets": ["gemini", "3p"]
+      }
+    }
+  },
   "tiers": {
     "low": [
       {
-        "model": "Gemini 4 Hydrogen",
+        "model": "gemini-4-hydrogen-low",
         "bucket": "gemini",
-        "effort": "low"
+        "weight": 0.6,
+        "tasks": ["quick", "research", "general"]
       },
       {
-        "model": "Claude Sonnet 5.5",
+        "model": "claude-sonnet-5-5-low",
         "bucket": "3p",
-        "effort": "low"
+        "weight": 0.4,
+        "tasks": ["coding", "review", "debug"],
+        "min_bucket_pct": 15.0
       }
     ],
     "medium": [
       {
-        "model": "Orchestrator (Carbon)",
+        "model": "gemini-pro-orchestrator",
         "bucket": "gemini",
-        "effort": "medium"
+        "weight": 0.45,
+        "tasks": ["architecture", "research", "general"]
       },
       {
-        "model": "Claude Sonnet 5.5",
+        "model": "claude-sonnet-5-5-medium",
         "bucket": "3p",
-        "effort": "medium"
+        "weight": 0.35,
+        "tasks": ["coding", "review", "debug", "security"],
+        "min_bucket_pct": 15.0
+      },
+      {
+        "model": "gpt-oss-120b-medium",
+        "bucket": "3p",
+        "weight": 0.2,
+        "tasks": ["quick", "research", "general"]
       }
     ],
     "high": [
       {
-        "model": "Orchestrator (Neon)",
+        "model": "gemini-pro-orchestrator-neon",
         "bucket": "gemini",
-        "effort": "high"
+        "weight": 0.45,
+        "tasks": ["architecture", "research", "general"]
       },
       {
-        "model": "Claude Opus 5.5",
+        "model": "claude-opus-5-5-high",
         "bucket": "3p",
-        "effort": "high"
+        "weight": 0.35,
+        "tasks": ["security", "review", "architecture", "debug"],
+        "min_bucket_pct": 20.0
       },
       {
-        "model": "Claude Sonnet 5.5",
+        "model": "claude-sonnet-5-5-high",
         "bucket": "3p",
-        "effort": "high"
+        "weight": 0.2,
+        "tasks": ["coding", "debug"]
       }
     ]
   }

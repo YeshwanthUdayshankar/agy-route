@@ -1,16 +1,18 @@
 # agy-route
 
-Orchestrator-first quota & complexity router for Antigravity CLI (`agy`).
-Implements **SRS-AGY-ROUTE-001 v1.0**.
+Task-aware, quota-paced model router for Antigravity CLI (`agy`).
+Implements **SRS-AGY-ROUTE-001 v1.0** with task-affinity and quota-paced distribution extensions (**v1.1**).
 
 It sits in front of the real `agy` binary on `$PATH`. Each time you run it, it:
 
-1. sorts the task into `low` / `medium` / `high`,
-2. checks how much of the Gemini quota and the Claude/GPT ("3p") quota is left,
-3. picks a model: the Orchestrator models while Gemini has quota left, then Claude Sonnet 5.5 or Claude Opus 5.5 once Gemini runs out,
-4. replaces itself with the real `agy` (`os.execv`), so you work directly in the normal CLI.
+1. classifies the task by **complexity tier** (`low` / `medium` / `high`) and **task category** (`architecture`, `security`, `debug`, `coding`, `review`, `research`, `quick`, `general`),
+2. checks how much of the Gemini quota and the Claude/GPT ("3p") quota is left — along with their reset-window pacing and any active per-model cooldowns,
+3. selects a model using **task affinity**, **quota pacing & reserve floors**, and **weighted usage balancing** across models (or strict Orchestrator-first priority with `"strategy": "priority"`),
+4. records the routing decision locally for distribution stats, and replaces itself with the real `agy` (`os.execv`) so you work directly in the normal CLI.
 
 It is a single Python 3.11+ file that uses only the standard library.
+
+Default SRS v1.0 tiers (kept for backward compatibility; see `examples/config.json` for a multi-model slug setup with task affinity, weights, and reserves):
 
 | tier   | Gemini available            | Gemini depleted → 3P          |
 |--------|-----------------------------|-------------------------------|
@@ -22,11 +24,12 @@ It is a single Python 3.11+ file that uses only the standard library.
 
 ```bash
 cd /data/projects/agy-route
-./agy-route --route-install          # ~/bin/agy -> agy-route, writes ~/.config/agy-route/config.json
+./agy-route --route-install          # installs ~/bin/agy and ~/bin/agy-route, writes ~/.config/agy-route/config.json
 echo 'export PATH="$HOME/bin:$PATH"' >> ~/.bashrc   # must be the LAST PATH edit in the file
 exec bash
 which -a agy                         # TC-01: ~/bin/agy first, ~/.local/bin/agy second
 agy --route-probe                    # check that the /usage parser understands your agy output
+agy --route-rebalance                # sync live models + remaining quota into config.json
 ```
 
 Turn on passive quota telemetry (FR-5) in `~/.gemini/antigravity-cli/settings.json`:
@@ -43,32 +46,55 @@ To keep an existing statusline script, set `chain_statusline_cmd` in the config 
 
 ```bash
 agy                                    # interactive, routed at interactive_default_tier (medium)
-agy -p "design threat model for KubeRay"   # headless, scored -> high
-agy -p "!low bash one-liner for disk usage" # inline tag, stripped before forwarding
-agy --tier high                        # force a tier (flag is stripped)
+agy -p "design threat model for KubeRay"   # headless, scored -> high, task=architecture/security
+agy -p "!low bash one-liner for disk usage" # inline tier tag, stripped before forwarding
+agy -p "!coding implement rate limiter"    # inline task tag, stripped before forwarding
+agy -p "!high:security audit auth flow"    # combined tier + task tag
+agy --tier high --task debug           # force tier and/or task (flags are stripped)
 agy --model "Gemini 4 Hydrogen"        # explicit model: router bypassed entirely
+agy --route-rebalance --dry-run        # preview model/quota rebalance before updating config.json
+agy --route-stats                      # view recent pool/model/tier/task usage distribution
 ```
 
 Wrapper-only commands (these are never passed to `agy`):
 
 | command | purpose |
 |---|---|
-| `agy --route-status [--probe]` | show the quota cache and where each tier would route right now |
-| `agy --route-classify "text"`  | show the heuristic score and the reasons behind it |
+| `agy --route-status [--probe]` | show quota cache, reset pacing, cooldowns, per-tier/task routing, and recent usage |
+| `agy --route-stats [--hours N] [--all] [--json]` | show usage distribution by pool, model, tier, and task category |
+| `agy --route-rebalance [--dry-run] [--no-prune] [--no-probe] [--json]` | query live `agy models` and `/usage` quota, then rebalance `config.json` tiers, weights, and task preferences |
+| `agy --route-classify "text"`  | show complexity score, tier, task category, and selected model |
 | `agy --route-probe`            | run `agy -p /usage` and print both the raw and parsed output |
-| `agy --route-install [--bin-dir D] [--force]` | create the symlink and the default config |
+| `agy --route-install [--bin-dir D] [--force]` | create the `agy` and `agy-route` symlinks and the default config |
+| `agy --route-help` / `agy-route --help` | show full `agy-route` help (`agy --help` also appends wrapper options below `agy`'s help) |
 | `agy --statusline`             | the statusline hook (`agy` calls this itself) |
 
 Environment variables: `AGY_ROUTE_DISABLE=1` (pass everything straight through), `AGY_ROUTE_DRY_RUN=1` (print the routed command, don't run it), `AGY_ROUTE_QUIET=1`, `AGY_ROUTE_CONFIG`, `AGY_ROUTE_CACHE_DIR`.
+
+## Task-based & quota-paced distribution
+
+See `examples/config.json` for a full model-slug configuration. Under `"routing"`:
+
+- **`strategy`**: `"balanced"` (default) enables task-affinity, quota pacing, reserve floors, and weighted usage balancing; `"priority"` uses strict SRS v1.0 sequential order.
+- **Task affinity**: prompts are categorized into `architecture`, `security`, `debug`, `coding`, `review`, `research`, `quick`, or `general`. Tag candidates with `"tasks": [...]` and/or set `"routing.task_preferences"` to steer each task category to its best-fit models.
+- **Quota pacing & reserves**: compares remaining quota against reset-window time (`pace = remaining_frac / time_remaining_frac`) to shift traffic away from fast-burning pools and consume surplus pools before they expire. `reserve_for_high_pct` (default `15%`) and per-candidate `min_bucket_pct` protect scarce quota for `high`-tier / expensive models.
+- **Weighted usage balancing**: add `"weight"` to candidates within a tier (including multiple models in the same pool, e.g. `gpt-oss-120b-medium` + `claude-sonnet-5-5-medium`) so traffic is distributed smoothly according to recent `history.jsonl` counts.
+- **Per-model cooldowns**: with `"cooldown_scope": "auto"` (default) or `"model"`, a 429 cools down the failing model (`model_cooldown_seconds`) and fails over to sibling models in the same pool before marking the entire pool depleted.
+- **Sticky resume & idle/pre-switch compaction**:
+  - `sticky_resume: true` (default) omits `--model` on `-c`/`--continue`/`-r`/`--resume`/`--conversation` so `agy` stays on the conversation's existing model and preserves its prompt/KV cache (only switching if you explicitly pass `--tier`/`--task`/`!tag` or the session's previous pool/model is depleted or in cooldown).
+  - `idle_resume_warn_minutes: 60` (set `0` to disable) prints a cold-cache `/compact` reminder when resuming a session idle longer than the threshold.
+  - `auto_compact_on_switch: false` (opt-in; timeout `compact_timeout_seconds: 30`) automatically runs headless `/compact` before switching models on a resumed session (using the previous model's warm cache when still available, else the new model; fails open if compaction errors).
+- **Auto-rebalance (`--route-rebalance`)**: queries live `agy models` and `/usage` quota, prunes unavailable models (unless `--no-prune`), adds available pool siblings, recalculates tier weights and `task_preferences` from remaining quota & reset pacing, and atomically updates `config.json` (use `--dry-run` to preview).
 
 ## Files
 
 | path | role |
 |---|---|
 | `agy_route.py` | all of the logic |
-| `agy-route` | tiny launcher (`python3 -S`, imports the module so its bytecode is cached); symlink this as `~/bin/agy` |
+| `agy-route` | tiny launcher (`python3 -S`, imports the module so its bytecode is cached); symlinked as `~/bin/agy` and `~/bin/agy-route` |
 | `~/.config/agy-route/config.json` | configuration (SRS §4.1); see `examples/config.json` |
-| `~/.cache/agy-route/quota.json` | quota cache (SRS §4.2), written atomically via `quota.json.tmp.<pid>` + `os.replace` |
+| `~/.cache/agy-route/quota.json` | quota cache + active per-model cooldowns, written atomically via `quota.json.tmp.<pid>` + `os.replace` |
+| `~/.cache/agy-route/history.jsonl` | bounded local routing telemetry used for usage balancing and `--route-stats` |
 | `~/.cache/agy-route/last_statusline.json` | the last raw statusline payload, for debugging the schema |
 
 ## Requirement traceability
@@ -110,4 +136,4 @@ Environment variables: `AGY_ROUTE_DISABLE=1` (pass everything straight through),
 python3 -m unittest discover -s tests -v
 ```
 
-42 tests: acceptance cases TC-01…TC-08 run end-to-end against a fake `agy` (`tests/fake_agy.py`), plus tests for every FR/NFR and unit tests for the classifier and parsers.
+76 tests: acceptance cases TC-01…TC-08 run end-to-end against a fake `agy` (`tests/fake_agy.py`), plus tests for task classification, quota-paced balancing, weighted distribution, per-model cooldowns, sticky resume, idle-resume hints & pre-switch compaction, routing stats, config rebalancing (`--route-rebalance`), help output, every FR/NFR, and parsers.
